@@ -106,6 +106,22 @@ def walk_node(node: nodes.NodeNG, state: State) -> t.Iterable[ItemData]:
         yield from func(node, state)
 
 
+def _is_type_checking_test(test_node: nodes.NodeNG) -> bool:
+    """Return ``True`` if an ``If`` test looks like a ``TYPE_CHECKING`` guard.
+
+    Matches by attribute name only -- the identifier ``TYPE_CHECKING`` is
+    conventional and not used for anything else, so we accept all common
+    aliases (``TYPE_CHECKING`` from ``from typing import TYPE_CHECKING``,
+    ``typing.TYPE_CHECKING``, ``t.TYPE_CHECKING`` from
+    ``import typing as t``) without doing astroid name inference.
+    """
+    if isinstance(test_node, nodes.Name):
+        return test_node.name == "TYPE_CHECKING"
+    if isinstance(test_node, nodes.Attribute):
+        return test_node.attrname == "TYPE_CHECKING"
+    return False
+
+
 def yield_module(node: nodes.Module, state: State) -> t.Iterable[ItemData]:
     path = node.path
     if isinstance(node.path, list):
@@ -122,29 +138,44 @@ def yield_module(node: nodes.Module, state: State) -> t.Iterable[ItemData]:
         "all": astroid_utils.get_module_all(node),
     }
 
+    def _record_import(child: nodes.ImportFrom) -> None:
+        # Note, the code below restricts to local imports, which was in sphinx-autoapi
+        # However, we potentially need all imports, to be able to resolve __all__ exports
+        # (i.e. the public API) since packages could expose aspects of other packages
+        # To limit what we store in the database, we allow for filtering out imports
+        # for example, it might be reasonably assumed that nothing imported from the typing module
+        # is part of the public API
+        if not (
+            child.level
+            or child.modname == state.package_name
+            or child.modname.startswith(state.package_name + ".")
+        ) and (
+            child.modname
+            and state.exclude_external_imports
+            and state.exclude_external_imports.fullmatch(child.modname)
+        ):
+            return
+
+        imports = parent.setdefault("imports", [])
+        for name, alias in child.names:
+            original_path = astroid_utils.get_full_import_name(child, alias or name)
+            imports.append((original_path, alias))
+
     for child in node.get_children():
         if isinstance(child, nodes.ImportFrom):
-            # Note, the code below restricts to local imports, which was in sphinx-autoapi
-            # However, we potentially need all imports, to be able to resolve __all__ exports
-            # (i.e. the public API) since packages could expose aspects of other packages
-            # To limit what we store in the database, we allow for filtering out imports
-            # for example, it might be reasonably assumed that nothing imported from the typing module
-            # is part of the public API
-            if not (
-                child.level
-                or child.modname == state.package_name
-                or child.modname.startswith(state.package_name + ".")
-            ) and (
-                child.modname
-                and state.exclude_external_imports
-                and state.exclude_external_imports.fullmatch(child.modname)
-            ):
-                continue
-
-            imports = parent.setdefault("imports", [])
-            for name, alias in child.names:
-                original_path = astroid_utils.get_full_import_name(child, alias or name)
-                imports.append((original_path, alias))
+            _record_import(child)
+        elif isinstance(child, nodes.If) and _is_type_checking_test(child.test):
+            # ``if TYPE_CHECKING: from X import Y as Y`` is a common idiom for
+            # making a name visible to static analysis (mypy, pyright) without
+            # incurring the runtime import cost. The package's PEP 562
+            # ``__getattr__`` typically resolves the same name at runtime. From
+            # autodoc2's perspective the import is part of the public surface --
+            # the user explicitly placed it under TYPE_CHECKING to be visible to
+            # tooling -- so it participates in ``__all__`` resolution alongside
+            # direct top-level imports.
+            for stmt in child.body:
+                if isinstance(stmt, nodes.ImportFrom):
+                    _record_import(stmt)
 
     yield parent
 
